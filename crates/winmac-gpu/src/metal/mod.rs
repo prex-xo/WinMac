@@ -383,6 +383,23 @@ impl Metal {
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
+    /// [`Metal::submit_words`] in its turn `ticket` of `turn` (`WINMAC_METAL_PARALLEL_SUBMIT`): the bridge waits
+    /// for the turn, puts the command buffer in the queue, passes the turn on and encodes while the next one does.
+    pub(crate) fn submit_words_turn(&self, words: &[u64], ticket: u64, turn: &std::sync::atomic::AtomicU64) -> Result<u64, u64> {
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            ticket,
+            turn: std::ptr::from_ref(turn) as u64,
+            ..Default::default()
+        };
+        // SAFETY: as `submit_words`; `turn` is a static the bridge reads and writes atomically.
+        let began = Instant::now();
+        unsafe { self.bridge.call(Call::Submit, &mut a) };
+        SUBMIT_ALL_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
     /// The last serial the GPU finished (one atomic load).
     pub(crate) fn completed(&self) -> u64 {
         COMPLETED.load(Ordering::Acquire)

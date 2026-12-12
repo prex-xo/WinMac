@@ -4856,7 +4856,9 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+// `ticket` and `turn` (WINMAC_METAL_PARALLEL_SUBMIT): the job's place in the layer's order, and the address of the
+// word that says whose turn it is to enqueue. 0 and 0: the old way, one submission at a time under the submit lock.
+struct submit_args { u64 stream, words, ok, serial, bad, ticket, turn; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -4999,9 +5001,69 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+// WINMAC_METAL_SUBMIT_PROF=1: the submit thread's CPU time by command kind (the decode loop), and the rest of each
+// submission (before the loop, after it: residency, commit), summed and logged every 5 s in ms a second.
+static _Atomic u64 sp_kind_ns[64], sp_kind_n[64], sp_pre_ns, sp_post_ns, sp_subs;
+static u64 sp_last;
+static int sp_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_SUBMIT_PROF"); on = e && strcmp(e, "0") != 0; }
+    return on;
+}
+static void sp_report(void)
+{
+    u64 now = now_ns();
+    if (!sp_last) { sp_last = now; return; }
+    if (now - sp_last < 5000000000ull) return;
+    double secs = (now - sp_last) / 1e9; sp_last = now;
+    char line[2000]; int n = snprintf(line, sizeof line, "winmac_metal: submit prof (ms/s): %llu submits, before loop %.1f, after loop %.1f; by kind:",
+        (unsigned long long)atomic_exchange(&sp_subs, 0), atomic_exchange(&sp_pre_ns, 0) / 1e6 / secs, atomic_exchange(&sp_post_ns, 0) / 1e6 / secs);
+    for (int shown = 0; shown < 22; shown++) {
+        int best = -1; u64 bv = 0;
+        for (int k = 0; k < 64; k++) { u64 v = atomic_load(&sp_kind_ns[k]); if (v > bv) { bv = v; best = k; } }
+        if (best < 0 || n > (int)sizeof line - 60) break;
+        u64 cnt = atomic_exchange(&sp_kind_n[best], 0);
+        atomic_store(&sp_kind_ns[best], 0);
+        n += snprintf(line + n, sizeof line - n, " k%d %.1f (%llu, %.1f us)", best, bv / 1e6 / secs, (unsigned long long)cnt, cnt ? bv / 1e3 / cnt : 0);
+    }
+    for (int k = 0; k < 64; k++) { atomic_store(&sp_kind_ns[k], 0); atomic_store(&sp_kind_n[k], 0); }
+    fprintf(stderr, "%s\n", line);
+}
+
+// WINMAC_METAL_PARALLEL_SUBMIT: the sync depth scratch buffer is one for every submission; two encoded at once take
+// it under this lock.
+static os_unfair_lock sync_scratch_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLBuffer> sync_depth_scratch_locked(u64 bytes, NSMutableArray * __strong *keep)
+{
+    os_unfair_lock_lock(&sync_scratch_lock);
+    id<MTLBuffer> b = sync_depth_scratch_buf(bytes, keep);
+    os_unfair_lock_unlock(&sync_scratch_lock);
+    return b;
+}
+// Waits until `turn` holds `ticket` (WINMAC_METAL_PARALLEL_SUBMIT): the jobs before have their command buffers in
+// the queue.
+static void wait_turn(_Atomic u64 *turn, u64 ticket)
+{
+    for (unsigned spins = 0; atomic_load_explicit(turn, memory_order_acquire) != ticket; spins++) {
+        if (spins < 256) sched_yield(); else usleep(20);
+    }
+}
+
+// WINMAC_METAL_PARALLEL_SUBMIT=<n> (the layer's side, crates/winmac-gpu/src/metal/queue.rs): n threads submit at
+// once. Each takes its turn (`ticket`) to make its command buffer, take the pooled buffers and its serial, and put
+// the command buffer in the queue (`enqueue`), under the submit lock; it gives the turn on and encodes outside the
+// lock, and commits. The queue runs command buffers in the order they were put in it, so the GPU sees the
+// submissions in the layer's order whoever finishes encoding first. A submission that commits command buffers of
+// its own on the way (the MetalFX scalers, structure builds) or uses state of the bridge's that one encoder at a
+// time may change keeps the lock and the turn to its commit, as before.
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    u64 sp_t0 = sp_on() ? now_ns() : 0, sp_loop_end = 0;
+    _Atomic u64 *turn_word = (a->ticket && a->turn) ? (_Atomic u64 *)(uintptr_t)a->turn : NULL;
+    u64 par_serial = 0;
+    if (turn_word) wait_turn(turn_word, a->ticket);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -5187,9 +5249,11 @@ static NTSTATUS submit(void *p)
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
+        int alone = 0;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
+            if (k == K_SPATIAL_UPSCALE || k == K_TEMPORAL_UPSCALE || k == K_AMBIENT || k >= K_BUILD_BOTTOM) alone = 1;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -5293,14 +5357,25 @@ static NTSTATUS submit(void *p)
                 tlab_cap = tlab.length;
             }
         }
+        // The pooled buffers are this submission's until its serial is known and finished.
+        if (scratch_slot >= 0) scratch_serial[scratch_slot] = ~0ull;
+        if (tlab_slot >= 0) tlab_serial[tlab_slot] = ~0ull;
+        if (turn_word && !alone && frame_levels_on() != 2) {
+            par_serial = ++last_serial;
+            [commands enqueue];
+            pthread_mutex_unlock(&submit_lock);
+            atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
+        }
         u64 at = 0;
         int ok = 1;
         u64 cur_begin[52], prev_begin[52];
         int have_cur = 0, adj = 0, adj_bar = 0;
+        if (sp_t0) atomic_fetch_add(&sp_pre_ns, now_ns() - sp_t0);
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
+            u64 sp_k = sp_t0 ? now_ns() : 0;
             const u64 *o = w + at + 1;
             if (kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
@@ -6048,8 +6123,10 @@ static NTSTATUS submit(void *p)
                           fprintf(stderr, "%s; %u draws, %u commands\n", line, draws, kinds);
                       }
                   } }
+                u64 sp_pe = sp_k ? now_ns() : 0;
                 END_BLIT
                 END_RENDER
+                if (sp_k) { atomic_fetch_add(&sp_kind_ns[55], now_ns() - sp_pe); atomic_fetch_add(&sp_kind_n[55], 1); }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
@@ -6187,7 +6264,9 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
+                u64 sp_p0 = sp_k ? now_ns() : 0;
                 END_COMPUTE
+                u64 sp_p1 = sp_k ? now_ns() : 0;
                 MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
@@ -6239,11 +6318,21 @@ static NTSTATUS submit(void *p)
                 } else {
                     gt_cur = NULL;
                 }
+                u64 sp_p2 = sp_k ? now_ns() : 0;
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 ENC_LABEL(render, 'R')
                 if (!render) { ok = 0; break; }
                 RESET_RENDER_CACHE();
+                u64 sp_p3 = sp_k ? now_ns() : 0;
                 [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (sp_k) {
+                    u64 sp_p4 = now_ns();
+                    atomic_fetch_add(&sp_kind_ns[50], sp_p0 - sp_k); atomic_fetch_add(&sp_kind_n[50], 1);
+                    atomic_fetch_add(&sp_kind_ns[51], sp_p1 - sp_p0); atomic_fetch_add(&sp_kind_n[51], 1);
+                    atomic_fetch_add(&sp_kind_ns[52], sp_p2 - sp_p1); atomic_fetch_add(&sp_kind_n[52], 1);
+                    atomic_fetch_add(&sp_kind_ns[53], sp_p3 - sp_p2); atomic_fetch_add(&sp_kind_n[53], 1);
+                    atomic_fetch_add(&sp_kind_ns[54], sp_p4 - sp_p3); atomic_fetch_add(&sp_kind_n[54], 1);
+                }
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -6489,7 +6578,7 @@ static NTSTATUS submit(void *p)
                         __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
                         u64 bpr = ((w * 4) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sp ? sync_depth_scratch_buf(bytes, &cb_retain) : nil;
+                        id<MTLBuffer> scratch = sp ? sync_depth_scratch_locked(bytes, &cb_retain) : nil;
                         if (!scratch) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
                         COMPUTE
@@ -6510,7 +6599,7 @@ static NTSTATUS submit(void *p)
                         u64 bpp = (mode == 0) ? 2 : (mode == 2 ? 4 : 1);
                         u64 bpr = ((w * bpp) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sync_depth_scratch_buf(bytes, &cb_retain);
+                        id<MTLBuffer> scratch = sync_depth_scratch_locked(bytes, &cb_retain);
                         if (!scratch) break;
                         BLIT
                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
@@ -6759,13 +6848,17 @@ static NTSTATUS submit(void *p)
             default:
                 ok = 0;
             }
+            if (sp_k) { u64 d = now_ns() - sp_k; atomic_fetch_add(&sp_kind_ns[kind & 63], d); atomic_fetch_add(&sp_kind_n[kind & 63], 1); }
             if (!ok) break;
             at += len;
         }
+        u64 sp_e = sp_t0 ? now_ns() : 0;
         END_COMPUTE
         END_BLIT
         END_RENDER
         END_ACCEL
+        if (sp_e) atomic_fetch_add(&sp_kind_ns[63], now_ns() - sp_e);
+        sp_loop_end = sp_t0 ? now_ns() : 0;
         free(clamped_at);
         free(rect_offs);
 #undef GT_OWN
@@ -6787,7 +6880,16 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
+            if (scratch_slot >= 0) scratch_serial[scratch_slot] = 0;
+            if (tlab_slot >= 0) tlab_serial[tlab_slot] = 0;
+            if (par_serial) {
+                // Already in the queue: it must be committed, or every command buffer behind it waits for good.
+                [commands encodeSignalEvent:event value:par_serial];
+                [commands commit];
+                return 0;
+            }
             pthread_mutex_unlock(&submit_lock);
+            if (turn_word) atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
@@ -6802,7 +6904,7 @@ static NTSTATUS submit(void *p)
             commit_took(began, "submit");
         }
         os_unfair_lock_unlock(&residency_lock);
-        u64 serial = ++last_serial;
+        u64 serial = par_serial ? par_serial : ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rt_scratch_serial_slot) *rt_scratch_serial_slot = serial;
@@ -6868,10 +6970,14 @@ static NTSTATUS submit(void *p)
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
         [commands commit];
-        pthread_mutex_unlock(&submit_lock);
+        if (!par_serial) {
+            pthread_mutex_unlock(&submit_lock);
+            if (turn_word) atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
+        }
         a->serial = serial;
         a->ok = 1;
     }
+    if (sp_t0) { atomic_fetch_add(&sp_post_ns, now_ns() - sp_loop_end); atomic_fetch_add(&sp_subs, 1); sp_report(); }
     return 0;
 }
 

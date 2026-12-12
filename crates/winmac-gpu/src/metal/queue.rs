@@ -200,6 +200,52 @@ struct CompletionState {
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
+
+/// `WINMAC_METAL_PARALLEL_SUBMIT=<n>` (1 to 4; unset 1): `n` submit workers. Each job gets a ticket as it is taken
+/// from [`SUBMIT`], in order. A batch waits for its turn in [`TURN`] only to put its command buffer in Metal's queue
+/// (the bridge passes the turn on at once) and encodes beside the next batch; what is done once a job is
+/// submitted (what it owes, its token) waits for its turn in [`FINISHED_TURN`]. Every other job (a present, a
+/// signal, uploads, a sync) runs alone in its turn, after everything ahead of it was submitted and accounted for,
+/// as with one worker. 1: no tickets, the old way.
+fn submit_workers() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("WINMAC_METAL_PARALLEL_SUBMIT").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).clamp(1, 4);
+        if n > 1 {
+            tracing::info!(workers = n, "metal: submissions are encoded by several threads at once, in order (WINMAC_METAL_PARALLEL_SUBMIT)");
+        }
+        n
+    })
+}
+/// The next job's ticket (taken under [`SUBMIT`]'s lock).
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+/// Whose turn it is to put a command buffer in the queue (the bridge reads and writes it too).
+static TURN: AtomicU64 = AtomicU64::new(1);
+/// Whose turn it is to account for its submission.
+static FINISHED_TURN: AtomicU64 = AtomicU64::new(1);
+
+fn wait_turn(turn: &AtomicU64, ticket: u64) {
+    let mut spins = 0u32;
+    while turn.load(Ordering::Acquire) != ticket {
+        spins += 1;
+        if spins < 256 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(20));
+        }
+    }
+}
+
+/// Passes both turns on when a job's work is over, whichever way it ended.
+struct TurnDone(u64);
+impl Drop for TurnDone {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            TURN.fetch_max(self.0 + 1, Ordering::AcqRel);
+            FINISHED_TURN.store(self.0 + 1, Ordering::Release);
+        }
+    }
+}
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
 static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
@@ -688,10 +734,13 @@ pub(crate) fn holds(queue: usize) -> bool {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
+        for worker in 0..submit_workers() {
+        let name = if worker == 0 { "winmac metal submit".to_string() } else { format!("winmac metal submit {worker}") };
+        let _ = std::thread::Builder::new().name(name).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let ordered = submit_workers() > 1;
             loop {
-                let job = {
+                let (job, ticket) = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while q.is_empty() {
                         q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -747,8 +796,14 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
-                    job
+                    let ticket = if ordered { NEXT_TICKET.fetch_add(1, Ordering::Relaxed) } else { 0 };
+                    (job, ticket)
                 };
+                let batch = matches!(&job, SubmitJob::Batch { words, .. } if !words.is_empty());
+                if ticket != 0 && !batch {
+                    wait_turn(&FINISHED_TURN, ticket);
+                }
+                let _turn = TurnDone(ticket);
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
                         if words.is_empty() {
@@ -772,7 +827,14 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = if ticket != 0 {
+                            let res = m.submit_words_turn(&words, ticket, &TURN);
+                            TURN.fetch_max(ticket + 1, Ordering::AcqRel);
+                            wait_turn(&FINISHED_TURN, ticket);
+                            res
+                        } else {
+                            m.submit_words(&words)
+                        };
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -866,6 +928,7 @@ fn workers() {
                 }
             }
         });
+        }
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
             loop {

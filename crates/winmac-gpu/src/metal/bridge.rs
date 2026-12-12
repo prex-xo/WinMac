@@ -402,6 +402,10 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// `WINMAC_METAL_PARALLEL_SUBMIT`: the job's place in order and the address of the word holding whose turn it
+    /// is to put a command buffer in the queue; 0 and 0 submit one at a time as before.
+    pub(crate) ticket: u64,
+    pub(crate) turn: u64,
 }
 
 #[repr(C)]
