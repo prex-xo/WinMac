@@ -1,0 +1,31 @@
+#!/bin/bash
+# What the app made by make-app.sh runs when it is opened: the game in <game folder> on the native Metal backend,
+# with no Terminal window. The output goes to bench-logs/play.log of this checkout.
+#
+#   tools/macos/play-app.sh <game folder> [<save backups folder>]
+#
+# Before each start the save folder is copied to <save backups folder> (default target/save-backups), one folder a
+# start. Settings: the full city as on the console (crowds, traffic, draw distance 1), a smaller picture for the GPU
+# (render scale 0.5: 960x544 before MetalFX) and nights at 0.5 of the stand-in light. Any WINMAC_* variable set
+# before this runs wins. Frame generation is the game's own option (settings menu), kept in its settings file.
+set -u
+game="${1:?usage: $0 <game folder> [<save backups folder>]}"
+cd "$(dirname "$0")/../.." || exit 1
+backups="${2:-$PWD/target/save-backups}"
+exe="$game/game_scarlett_master.exe"
+tell() { /usr/bin/osascript -e "display alert \"GTA VI\" message \"$1\"" >/dev/null 2>&1; }
+[ -f "$exe" ] || { tell "The game is not in $game any more. Run tools/macos/make-app.sh again with its folder."; exit 1; }
+if pgrep -f 'release/winmac\.exe' >/dev/null; then tell "The game is already running."; exit 0; fi
+# Opened from the Finder the app has only the system's PATH: the build tools are Homebrew's.
+export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export WINEPREFIX="${WINEPREFIX:-$PWD/target/wineprefix-play}"
+data="$WINEPREFIX/drive_c/users/crossover/AppData/Local/winmac/data"
+if [ -d "$data" ]; then
+  mkdir -p "$backups" && cp -cRp "$data" "$backups/winmac-before-play-$(date +%Y%m%d-%H%M%S)" \
+    || { tell "The save could not be backed up to $backups: the game was not started."; exit 1; }
+fi
+export WINMAC_CROWD_DENSITY="${WINMAC_CROWD_DENSITY:-1}" WINMAC_TRAFFIC_DENSITY="${WINMAC_TRAFFIC_DENSITY:-1}"
+export WINMAC_DRAW_SCALE="${WINMAC_DRAW_SCALE:-1}" WINMAC_UPSCALER_MODE="${WINMAC_UPSCALER_MODE:-balanced}"
+export WINMAC_AMBIENT_FLOOR="${WINMAC_AMBIENT_FLOOR:-0.5}"
+mkdir -p bench-logs
+exec bash tools/macos/repro-native.sh "$exe" > bench-logs/play.log 2>&1
