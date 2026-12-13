@@ -5028,6 +5028,18 @@ static void sp_report(void)
         n += snprintf(line + n, sizeof line - n, " k%d %.1f (%llu, %.1f us)", best, bv / 1e6 / secs, (unsigned long long)cnt, cnt ? bv / 1e3 / cnt : 0);
     }
     for (int k = 0; k < 64; k++) { atomic_store(&sp_kind_ns[k], 0); atomic_store(&sp_kind_n[k], 0); }
+    {
+        // A fixed loop timed on this thread, and its QoS class: a thread moved to an efficiency core runs it slower.
+        u64 c0 = now_ns(); volatile u64 x = 1;
+        for (u64 q = 0; q < 2000000; q++) x = x * 6364136223846793005ull + q;
+        qos_class_t qc = qos_class_self();
+        thread_time_constraint_policy_data_t tc = {0}; mach_msg_type_number_t tcn = THREAD_TIME_CONSTRAINT_POLICY_COUNT; boolean_t tcd = 0;
+        kern_return_t tkr = thread_policy_get(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc, &tcn, &tcd);
+        thread_precedence_policy_data_t pp = {0}; mach_msg_type_number_t ppn = THREAD_PRECEDENCE_POLICY_COUNT; boolean_t ppd = 0;
+        thread_policy_get(mach_thread_self(), THREAD_PRECEDENCE_POLICY, (thread_policy_t)&pp, &ppn, &ppd);
+        n += snprintf(line + n, sizeof line - n, "; calib %.2f ms qos 0x%x rt kr=%d default=%d period=%u comp=%u constr=%u; precedence %d default=%d; tid %u",
+                      (now_ns() - c0) / 1e6, (unsigned)qc, tkr, tcd, tc.period, tc.computation, tc.constraint, pp.importance, ppd, pthread_mach_thread_np(pthread_self()));
+    }
     fprintf(stderr, "%s\n", line);
 }
 

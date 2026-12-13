@@ -201,6 +201,18 @@ static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held:
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 
+/// `WINMAC_METAL_SUBMIT_QOS=1`: the submit and completion threads ask macOS for the user-interactive class, so the
+/// scheduler keeps them on performance cores (a thread with no class can be moved to an efficiency core when many
+/// threads are busy; the submit thread's Metal calls then take several times as long).
+fn promote_queue_thread(name: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("WINMAC_METAL_SUBMIT_QOS")) {
+        return;
+    }
+    let (ok, status, qos_rc, _) = super::bridge::promote_current_thread_qos(false);
+    tracing::info!(thread = name, ok, status, qos_rc, "metal: queue thread asks for the user-interactive class (WINMAC_METAL_SUBMIT_QOS)");
+}
+
 /// `WINMAC_METAL_PARALLEL_SUBMIT=<n>` (1 to 4; unset 1): `n` submit workers. Each job gets a ticket as it is taken
 /// from [`SUBMIT`], in order. A batch waits for its turn in [`TURN`] only to put its command buffer in Metal's queue
 /// (the bridge passes the turn on at once) and encodes beside the next batch; what is done once a job is
@@ -738,6 +750,7 @@ fn workers() {
         let name = if worker == 0 { "winmac metal submit".to_string() } else { format!("winmac metal submit {worker}") };
         let _ = std::thread::Builder::new().name(name).spawn(|| {
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("submit");
             let ordered = submit_workers() > 1;
             loop {
                 let (job, ticket) = {
@@ -931,6 +944,7 @@ fn workers() {
         }
         let _ = std::thread::Builder::new().name("winmac metal completion".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            promote_queue_thread("completion");
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
