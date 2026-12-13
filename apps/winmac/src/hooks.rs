@@ -278,6 +278,9 @@ pub fn graphics_settings(base: usize) {
     match unsafe { winmac_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_apply_hook as *const () as usize, &ORIG_SETTINGS_APPLY) } {
         Ok(()) => println!("graphics set   written at frame_settings_mgr_apply (title+{:#x}): {}", f.rva, if summary.is_empty() { "nothing (inspect)".into() } else { summary }),
         Err(e) => println!("graphics set   hook at title+{:#x} not placed ({e}): the title's own settings", f.rva),
+    }
+}
+
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 static RENDER_PERCENT: OnceLock<i32> = OnceLock::new();
