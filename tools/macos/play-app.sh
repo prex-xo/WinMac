@@ -28,4 +28,11 @@ export WINMAC_CROWD_DENSITY="${WINMAC_CROWD_DENSITY:-1}" WINMAC_TRAFFIC_DENSITY=
 export WINMAC_DRAW_SCALE="${WINMAC_DRAW_SCALE:-1}" WINMAC_UPSCALER_MODE="${WINMAC_UPSCALER_MODE:-balanced}"
 export WINMAC_AMBIENT_FLOOR="${WINMAC_AMBIENT_FLOOR:-0.5}"
 mkdir -p bench-logs
+# Texture cache: keep up to 1 GiB of the game's texture levels instead of 128 MiB (the default while the memory
+# governor is off). At 128 MiB the store dropped and re-read 1-1.8 GB of textures every ~20 s in play on the CPU,
+# worst in shops and after a respawn (2026-12-13). Remove this line to go back.
+export WINMAC_KEPT_MIPS_MB="${WINMAC_KEPT_MIPS_MB:-1024}"
+# Heat: the Mac's thermal pressure level (0 normal, 1 moderate, 2 heavy, ...) every 10 s while the game runs, UTC times
+# like play.log, to bench-logs/thermal.log.
+( sleep 15; while pgrep -f winmac.exe >/dev/null; do echo "$(date -u +%H:%M:%S) $(notifyutil -g com.apple.system.thermalpressurelevel | awk '{print $2}')"; sleep 10; done ) > bench-logs/thermal.log 2>&1 &
 exec bash tools/macos/repro-native.sh "$exe" > bench-logs/play.log 2>&1
