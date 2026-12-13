@@ -35,4 +35,9 @@ export WINMAC_KEPT_MIPS_MB="${WINMAC_KEPT_MIPS_MB:-1024}"
 # Heat: the Mac's thermal pressure level (0 normal, 1 moderate, 2 heavy, ...) every 10 s while the game runs, UTC times
 # like play.log, to bench-logs/thermal.log.
 ( sleep 15; while pgrep -f winmac.exe >/dev/null; do echo "$(date -u +%H:%M:%S) $(notifyutil -g com.apple.system.thermalpressurelevel | awk '{print $2}')"; sleep 10; done ) > bench-logs/thermal.log 2>&1 &
+# The app's identity (2026-12-14): "Grand Theft Auto VI" in the menu bar and the Dock instead of "wine", the app's icon
+# in the Dock, "GTA VI" as the window's title instead of the title's own, and macOS full screen once the window shows.
+export WINMAC_APP_NAME="${WINMAC_APP_NAME:-Grand Theft Auto VI}" WINMAC_WINDOW_TITLE="${WINMAC_WINDOW_TITLE:-GTA VI}"
+export WINMAC_FULLSCREEN="${WINMAC_FULLSCREEN:-1}"
+[ -n "${WINMAC_APP_DIR:-}" ] && [ -f "$WINMAC_APP_DIR/Contents/Resources/AppIcon.icns" ] && export WINMAC_APP_ICON="${WINMAC_APP_ICON:-$WINMAC_APP_DIR/Contents/Resources/AppIcon.icns}"
 exec bash tools/macos/repro-native.sh "$exe" > bench-logs/play.log 2>&1

@@ -893,6 +893,57 @@ static void install_mouse_monitor_main(void)
 }
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
+// The app's identity, on the main thread once the game's window has its layer (original Mac work for the packaged app):
+// - `WINMAC_APP_NAME=<name>`: the name macOS shows for this process in the menu bar, the Dock and the app switcher
+//   (LaunchServices' display name, the call Java's -Xdock:name makes), and the title of the application menu. Without
+//   it the process is Wine's loader and shows as "wine".
+// - `WINMAC_APP_ICON=<path of an .icns or image>`: the Dock icon.
+// - `WINMAC_FULLSCREEN=1`: the window goes to macOS full screen (its own Space) a moment after it is shown.
+static void app_identity_main(void)
+{
+    const char *name = getenv("WINMAC_APP_NAME");
+    if (name && *name) {
+        NSString *n = [NSString stringWithUTF8String:name];
+        typedef CFTypeRef (*asn_fn)(void);
+        typedef OSStatus (*set_fn)(int, CFTypeRef, CFStringRef, CFTypeRef, CFDictionaryRef *);
+        asn_fn get_asn = (asn_fn)dlsym(RTLD_DEFAULT, "_LSGetCurrentApplicationASN");
+        set_fn set_item = (set_fn)dlsym(RTLD_DEFAULT, "_LSSetApplicationInformationItem");
+        CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "_kLSDisplayNameKey");
+        int st = -1;
+        if (get_asn && set_item && key && *key) {
+            CFTypeRef asn = get_asn();
+            if (asn) st = (int)set_item(-2, asn, *key, (__bridge CFStringRef)n, NULL);
+        }
+        NSMenu *menu = NSApp.mainMenu;
+        if (menu.numberOfItems > 0) {
+            NSMenuItem *app = [menu itemAtIndex:0];
+            app.title = n;
+            app.submenu.title = n;
+        }
+        fprintf(stderr, "winmac_metal: app name \"%s\" (WINMAC_APP_NAME; LaunchServices answered %d, 0 is done)\n", name, st);
+    }
+    const char *icon = getenv("WINMAC_APP_ICON");
+    if (icon && *icon) {
+        NSImage *image = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:icon]];
+        if (image) NSApp.applicationIconImage = image;
+        fprintf(stderr, "winmac_metal: Dock icon %s (WINMAC_APP_ICON)\n", image ? "set" : "not read");
+    }
+    const char *fs = getenv("WINMAC_FULLSCREEN");
+    if (fs && strcmp(fs, "1") == 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            NSView *view = (__bridge NSView *)metal_view;
+            NSWindow *w = [view isKindOfClass:[NSView class]] ? view.window : nil;
+            if (!w) { fprintf(stderr, "winmac_metal: full screen: no window (WINMAC_FULLSCREEN)\n"); return; }
+            if (w.styleMask & NSWindowStyleMaskFullScreen) return;
+            w.collectionBehavior = (w.collectionBehavior & ~NSWindowCollectionBehaviorFullScreenAuxiliary) | NSWindowCollectionBehaviorFullScreenPrimary;
+            [NSApp activateIgnoringOtherApps:YES];
+            [w makeKeyAndOrderFront:nil];
+            [w toggleFullScreen:nil];
+            fprintf(stderr, "winmac_metal: full screen asked (WINMAC_FULLSCREEN)\n");
+        });
+    }
+}
+
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
@@ -928,6 +979,7 @@ static NTSTATUS make_layer(void *p)
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 install_mouse_monitor_main();
+                app_identity_main();
             });
         }
         CGSize size = fit_layer();
@@ -1060,7 +1112,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
     "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
     "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "static float4 fps_hud_shade(V v, constant FpsHud &h) {\n"
     "    float sc = h.inv_target.z;\n"
     "    float radius = 3.5 * sc;\n"
     "    float2 half_sz = h.rect.zw * 0.5;\n"
@@ -1098,6 +1150,12 @@ static NSString *const PRESENT_SOURCE = @
     "    }\n"
     "    return bg;\n"
     "}\n"
+    // The counter's opacity (inv_target.w, 0 meaning whole): the settings menu's transparency.
+    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    float4 c = fps_hud_shade(v, h);\n"
+    "    float op = h.inv_target.w > 0.0 ? h.inv_target.w : 1.0;\n"
+    "    return float4(c.rgb, c.a * op);\n"
+    "}\n"
     // A panel of the layer's own (entry 18): its texels as they are, one to a pixel of the drawable.
     "fragment float4 panel_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1117,6 +1175,23 @@ static int fps_overlay_enabled(void)
     if (fps_overlay_on < 0) fps_overlay_on = fps_overlay_env();
     return fps_overlay_on;
 }
+// The counter's corner and opacity (original Mac work): `WINMAC_METAL_HUD_CORNER=left|right` (top left, the default, or
+// top right) and `WINMAC_METAL_HUD_OPACITY=<10..100>` (percent, 100 the default); the settings menu changes both while
+// the title runs (entry 18, options 4 and 5).
+static int hud_corner_env(void)
+{
+    const char *e = getenv("WINMAC_METAL_HUD_CORNER");
+    return e && strcasecmp(e, "right") == 0 ? 1 : 0;
+}
+static int hud_opacity_env(void)
+{
+    const char *e = getenv("WINMAC_METAL_HUD_OPACITY");
+    int v = e ? atoi(e) : 100;
+    return v < 10 ? (e ? 10 : 100) : v > 100 ? 100 : v;
+}
+static int hud_corner = -1, hud_opacity = -1;
+static int hud_corner_now(void) { if (hud_corner < 0) hud_corner = hud_corner_env(); return hud_corner; }
+static int hud_opacity_now(void) { if (hud_opacity < 0) hud_opacity = hud_opacity_env(); return hud_opacity; }
 
 static uint8_t hud_char_code(char ch)
 {
@@ -1358,14 +1433,14 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     float box_w = (text_w + 10.0f) * sc;
     float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
-    hud->rect[0] = margin;
+    hud->rect[0] = hud_corner_now() == 1 && target_w > box_w + 2.0f * margin ? target_w - margin - box_w : margin;
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
     hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
     hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
     hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
+    hud->inv_target[3] = (float)hud_opacity_now() / 100.0f;
 
     if (disp_fps < 0.0 || disp_fps >= 28.0) {
         hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
@@ -1806,7 +1881,9 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
 //         0: MetalFX frame interpolation (0 off, 1 on, 2 as WINMAC_METALFX_FG says);
 //         1: the frame-rate counter (0 off, 1 on, 2 as WINMAC_METAL_FPS_OVERLAY says);
 //         2: the present filter (0 nearest, 1 linear, 2 MetalFX spatial, 3 as WINMAC_METAL_PRESENT_FILTER says);
-//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says).
+//         3: frame interpolation's mended motion vectors and real camera (0 off, 1 on, 2 as WINMAC_METALFX_FG_CLEAN says);
+//         4: the counter's corner (0 top left, 1 top right, 2 as WINMAC_METAL_HUD_CORNER says);
+//         5: the counter's opacity in percent (10 to 100; 0 as WINMAC_METAL_HUD_OPACITY says).
 #define PANELS 3
 static id<MTLTexture> panel_tex[PANELS];
 static u64 panel_place[PANELS], panel_inset[PANELS];
@@ -1861,6 +1938,14 @@ static NTSTATUS panel(void *p)
         } else if (a->op == 2 && a->slot == 2) {
             present_filter_mode = a->value >= 3 ? present_filter_env() : (int)a->value;
             a->value = present_filter_mode;
+            a->ok = 1;
+        } else if (a->op == 2 && a->slot == 4) {
+            hud_corner = a->value >= 2 ? hud_corner_env() : (int)a->value;
+            a->value = hud_corner;
+            a->ok = 1;
+        } else if (a->op == 2 && a->slot == 5) {
+            hud_opacity = a->value == 0 || a->value > 100 ? hud_opacity_env() : a->value < 10 ? 10 : (int)a->value;
+            a->value = hud_opacity;
             a->ok = 1;
         } else if (a->op == 2 && a->slot == 3) {
             fg_clean_on = a->value >= 2 ? fg_clean_env() : a->value != 0;

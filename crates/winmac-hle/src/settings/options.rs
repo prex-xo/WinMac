@@ -25,6 +25,10 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// The counter's corner (`winmac_gpu::live`): 0 top left, 1 top right.
+    CounterCorner,
+    /// The counter's opacity in percent (`winmac_gpu::live`).
+    CounterOpacity,
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
@@ -139,9 +143,27 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_counter",
         page: Page::Picture,
         label: "Frame-rate counter",
-        about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while shaders are being made, how many are left and done.",
+        about: "The counter in the window's corner (Counter corner picks which), all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while shaders are being made, how many are left and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "counter_corner",
+        page: Page::Picture,
+        label: "Counter corner",
+        about: "Where the frame-rate counter sits: the top left or the top right corner of the window.",
+        target: Target::CounterCorner,
+        choices: &[c("top left", 0.0), c("top right", 1.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "counter_opacity",
+        page: Page::Picture,
+        label: "Counter opacity",
+        about: "How solid the frame-rate counter is drawn: 100% fully, lower lets the game show through.",
+        target: Target::CounterOpacity,
+        choices: &[c("25%", 25.0), c("40%", 40.0), c("60%", 60.0), c("80%", 80.0), c("100%", 100.0)],
         when: When::Now,
     },
     Setting {

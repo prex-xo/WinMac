@@ -54,6 +54,11 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::CounterCorner => match env("WINMAC_METAL_HUD_CORNER").unwrap_or_else(|| "left".to_owned()).to_ascii_lowercase().as_str() {
+            "right" => "1".to_owned(),
+            _ => "0".to_owned(),
+        },
+        Target::CounterOpacity => env("WINMAC_METAL_HUD_OPACITY").unwrap_or_else(|| "100".to_owned()),
         Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
         Target::Control(control) => {
             let name = match control {
@@ -143,6 +148,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::CounterCorner => live::ask(Live::CounterCorner, number),
+        Target::CounterOpacity => live::ask(Live::CounterOpacity, number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
     }
 }
@@ -171,7 +178,7 @@ fn ours_status(target: Target) -> String {
             None => String::new(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
-        Target::FrameCounter => String::new(),
+        Target::FrameCounter | Target::CounterCorner | Target::CounterOpacity => String::new(),
     }
 }
 
