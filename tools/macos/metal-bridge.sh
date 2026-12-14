@@ -4941,9 +4941,11 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-// `ticket` and `turn` (WINMAC_METAL_PARALLEL_SUBMIT): the job's place in the layer's order, and the address of the
-// word that says whose turn it is to enqueue. 0 and 0: the old way, one submission at a time under the submit lock.
-struct submit_args { u64 stream, words, ok, serial, bad, ticket, turn; };
+struct submit_args { u64 stream, words, ok, serial, bad; };
+// 24 (WINMAC_METAL_PARALLEL_SUBMIT only): 7 in turn `ticket`; `turn` is the address of the word that says whose
+// turn it is to enqueue. A call of its own, so 7 and its struct stay as they were: a layer and a bridge built
+// apart can never read a ticket that was not passed (and wait for a turn that never comes).
+struct submit_turn_args { struct submit_args a; u64 ticket, turn; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -5154,13 +5156,13 @@ static void wait_turn(_Atomic u64 *turn, u64 ticket)
 // submissions in the layer's order whoever finishes encoding first. A submission that commits command buffers of
 // its own on the way (the MetalFX scalers, structure builds) or uses state of the bridge's that one encoder at a
 // time may change keeps the lock and the turn to its commit, as before.
-static NTSTATUS submit(void *p)
+static NTSTATUS submit_in_turn(struct submit_args *a, u64 ticket, u64 turn)
 {
-    struct submit_args *a = p;
     u64 sp_t0 = sp_on() ? now_ns() : 0, sp_loop_end = 0;
-    _Atomic u64 *turn_word = (a->ticket && a->turn) ? (_Atomic u64 *)(uintptr_t)a->turn : NULL;
+    // NULL for every call to 7: the single-worker path, exactly as before WINMAC_METAL_PARALLEL_SUBMIT.
+    _Atomic u64 *turn_word = (ticket && turn) ? (_Atomic u64 *)(uintptr_t)turn : NULL;
     u64 par_serial = 0;
-    if (turn_word) wait_turn(turn_word, a->ticket);
+    if (turn_word) wait_turn(turn_word, ticket);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -5454,14 +5456,17 @@ static NTSTATUS submit(void *p)
                 tlab_cap = tlab.length;
             }
         }
-        // The pooled buffers are this submission's until its serial is known and finished.
-        if (scratch_slot >= 0) scratch_serial[scratch_slot] = ~0ull;
-        if (tlab_slot >= 0) tlab_serial[tlab_slot] = ~0ull;
+        // In turn only: the pooled buffers are this submission's until its serial is known and finished (another
+        // worker may pick buffers while this one encodes outside the lock). One worker holds the lock to its commit.
+        if (turn_word) {
+            if (scratch_slot >= 0) scratch_serial[scratch_slot] = ~0ull;
+            if (tlab_slot >= 0) tlab_serial[tlab_slot] = ~0ull;
+        }
         if (turn_word && !alone && frame_levels_on() != 2) {
             par_serial = ++last_serial;
             [commands enqueue];
             pthread_mutex_unlock(&submit_lock);
-            atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
+            atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
         }
         u64 at = 0;
         int ok = 1;
@@ -6675,7 +6680,7 @@ static NTSTATUS submit(void *p)
                         __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
                         u64 bpr = ((w * 4) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sp ? sync_depth_scratch_locked(bytes, &cb_retain) : nil;
+                        id<MTLBuffer> scratch = sp ? (turn_word ? sync_depth_scratch_locked(bytes, &cb_retain) : sync_depth_scratch_buf(bytes, &cb_retain)) : nil;
                         if (!scratch) break;
                         uint32_t stride = (uint32_t)(bpr / 4);
                         COMPUTE
@@ -6696,7 +6701,7 @@ static NTSTATUS submit(void *p)
                         u64 bpp = (mode == 0) ? 2 : (mode == 2 ? 4 : 1);
                         u64 bpr = ((w * bpp) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
-                        id<MTLBuffer> scratch = sync_depth_scratch_locked(bytes, &cb_retain);
+                        id<MTLBuffer> scratch = (turn_word ? sync_depth_scratch_locked(bytes, &cb_retain) : sync_depth_scratch_buf(bytes, &cb_retain));
                         if (!scratch) break;
                         BLIT
                         [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
@@ -6977,8 +6982,8 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
-            if (scratch_slot >= 0) scratch_serial[scratch_slot] = 0;
-            if (tlab_slot >= 0) tlab_serial[tlab_slot] = 0;
+            if (turn_word && scratch_slot >= 0) scratch_serial[scratch_slot] = 0;
+            if (turn_word && tlab_slot >= 0) tlab_serial[tlab_slot] = 0;
             if (par_serial) {
                 // Already in the queue: it must be committed, or every command buffer behind it waits for good.
                 [commands encodeSignalEvent:event value:par_serial];
@@ -6986,7 +6991,7 @@ static NTSTATUS submit(void *p)
                 return 0;
             }
             pthread_mutex_unlock(&submit_lock);
-            if (turn_word) atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
+            if (turn_word) atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
@@ -7069,13 +7074,22 @@ static NTSTATUS submit(void *p)
         [commands commit];
         if (!par_serial) {
             pthread_mutex_unlock(&submit_lock);
-            if (turn_word) atomic_store_explicit(turn_word, a->ticket + 1, memory_order_release);
+            if (turn_word) atomic_store_explicit(turn_word, ticket + 1, memory_order_release);
         }
         a->serial = serial;
         a->ok = 1;
     }
     if (sp_t0) { atomic_fetch_add(&sp_post_ns, now_ns() - sp_loop_end); atomic_fetch_add(&sp_subs, 1); sp_report(); }
     return 0;
+}
+static NTSTATUS submit(void *p)
+{
+    return submit_in_turn(p, 0, 0);
+}
+static NTSTATUS submit_turn(void *p)
+{
+    struct submit_turn_args *t = p;
+    return submit_in_turn(&t->a, t->ticket, t->turn);
 }
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
@@ -7754,6 +7768,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     structure,
     poll_mouse,
+    submit_turn,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null
